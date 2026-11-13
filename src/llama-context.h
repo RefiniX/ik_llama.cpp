@@ -108,6 +108,9 @@ struct llama_kv_cache {
     uint32_t used = 0; // used cells (i.e. at least one seq_id)
     uint32_t used_max = 0; // no cell at or above this index is used
 
+    // per-sequence scans stop at used_max (cells at or above it are empty)
+    uint32_t scan_end() const { return recurrent ? size : (used_max < size ? used_max : size); }
+
     std::vector<uint32_t> row_count;
 
     bool any_compacted() const { return !row_count.empty(); }
