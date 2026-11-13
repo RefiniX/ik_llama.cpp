@@ -2249,7 +2249,7 @@ static void llama_kv_cache_compact_swa(struct llama_context & lctx, uint32_t n_t
 
 // find how many cells are currently in use
 static uint32_t llama_kv_cache_cell_max(const struct llama_kv_cache & cache) {
-    for (uint32_t i = cache.size; i > 0; --i) {
+    for (uint32_t i = cache.scan_end(); i > 0; --i) {
         const llama_kv_cell & cell = cache.cells[i - 1];
 
         if (cell.pos >= 0 && !cell.is_empty()) {
@@ -3095,6 +3095,7 @@ static void llama_kv_cache_seq_cp(
 
             cache.cells[seq_id_dst].pos = cache.cells[seq_id_src].pos;
             cache.cells[seq_id_dst].tok = cache.cells[seq_id_src].tok;
+            cache.used_max = std::max(cache.used_max, (uint32_t) seq_id_dst + 1);
         }
         return;
     }
@@ -3116,7 +3117,8 @@ static void llama_kv_cache_seq_cp(
 
     cache.head = 0;
 
-    for (uint32_t i = 0; i < cache.size; ++i) {
+    const uint32_t n_scan = cache.scan_end();
+    for (uint32_t i = 0; i < n_scan; ++i) {
         if (cache.cells[i].has_seq_id(seq_id_src) && cache.cells[i].pos >= p0 && cache.cells[i].pos < p1) {
             cache.cells[i].seq_id.insert(seq_id_dst);
         }
@@ -3185,7 +3187,8 @@ static void llama_kv_cache_seq_add(
         return;
     }
 
-    for (uint32_t i = 0; i < cache.size; ++i) {
+    const uint32_t n_scan = cache.scan_end();
+    for (uint32_t i = 0; i < n_scan; ++i) {
         if (cache.cells[i].has_seq_id(seq_id) && cache.cells[i].pos >= p0 && cache.cells[i].pos < p1) {
             cache.has_shift = true;
             cache.cells_disordered = true;
@@ -3238,7 +3241,8 @@ static void llama_kv_cache_seq_div(
         return;
     }
 
-    for (uint32_t i = 0; i < cache.size; ++i) {
+    const uint32_t n_scan = cache.scan_end();
+    for (uint32_t i = 0; i < n_scan; ++i) {
         if (cache.cells[i].has_seq_id(seq_id) && cache.cells[i].pos >= p0 && cache.cells[i].pos < p1) {
             cache.has_shift = true;
 
@@ -3266,7 +3270,8 @@ static llama_pos llama_kv_cache_seq_pos_max(const struct llama_kv_cache & cache,
 static llama_pos llama_kv_cache_seq_pos_min(const struct llama_kv_cache & cache, llama_seq_id seq_id) {
     llama_pos result = -1;
 
-    for (uint32_t i = 0; i < cache.size; ++i) {
+    const uint32_t n_scan = cache.scan_end();
+    for (uint32_t i = 0; i < n_scan; ++i) {
         if (cache.cells[i].has_seq_id(seq_id)) {
             result = cache.cells[i].pos;
             break;

@@ -114,6 +114,8 @@ struct llama_kv_cache {
     // QSA past the budget: hidden cells for the spare top-k slots; the last n_reserved cells never take a token
     uint32_t qsa_spare  = 0;
     uint32_t n_reserved = 0;
+    // per-sequence scans stop at used_max (cells at or above it are empty)
+    uint32_t scan_end() const { return recurrent ? size : (used_max < size ? used_max : size); }
 
     std::vector<uint32_t> row_count;
 
