@@ -32203,6 +32203,11 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
         ggml_numa_set_thread_node(ggml_numa_node_for_thread(state->ith, state->shared->n_threads));
     }
 
+#if defined(__SSE__) && !defined(__riscv)
+    // FTZ | DAZ: denormal operands are very slow on Intel (microcode assist)
+    _mm_setcsr(_mm_getcsr() | 0x8040);
+#endif
+
     struct ggml_compute_params params = {
         /*.ith   =*/ state->ith,
         /*.nth   =*/ state->shared->n_threads,
