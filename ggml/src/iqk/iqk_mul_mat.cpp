@@ -1114,9 +1114,12 @@ extern "C" IQK_API bool iqk_moe_fused_up_gate(long Nx, long Ny, long ne00, int n
     }
     auto num_rows = MulMat::num_rows(ggml_type(typeA));
     GGML_ASSERT(Nx%num_rows == 0);
-    auto nrc_x = (Nx/num_rows + nth - 1)/nth;
-    auto first_x = ith*nrc_x;
-    if (first_x + nrc_x > Nx/num_rows) nrc_x = Nx/num_rows - first_x;
+    // Units [nunit*ith/nth, nunit*(ith+1)/nth): every thread gets the floor or the ceiling of the average. The ceil
+    // split (ceil(nunit/nth) per thread) left threads idle: 80 units on 32 threads gave 27 threads 3 and five none.
+    const long nunit = Nx/num_rows;
+    long first_x = nunit*ith/nth;
+    long nrc_x   = nunit*(ith + 1)/nth - first_x;
+    if (nrc_x <= 0) return true;
     first_x *= num_rows;
     nrc_x *= num_rows;
     DataInfo info{C + first_x, (const char *)B, nb1/sizeof(float),
