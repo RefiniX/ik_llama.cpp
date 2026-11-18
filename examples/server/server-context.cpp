@@ -4346,6 +4346,8 @@ bool server_context::create_checkpoint(server_slot & slot, bool prompt_end) {
                 }
             }
         }
+        // every checkpoint of a context has the same size: the buffer of an evicted one is reused as is
+        decltype(server_prompt_checkpoint::data) reuse;
         if (is_lcp && slot.server_cached_prompt.checkpoints.size() >= effective_cap &&
             !slot.server_cached_prompt.checkpoints.back().prompt_end &&
             !slot.server_cached_prompt.checkpoints.back().is_lcp_root) {
@@ -4383,10 +4385,14 @@ bool server_context::create_checkpoint(server_slot & slot, bool prompt_end) {
                 const auto & cur = *it;
                 SLT_WRN(slot, "erasing old context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
                     cur.pos_min, cur.pos_max, cur.n_tokens, (float)cur.data.size() / 1024 / 1024);
+                if (reuse.empty()) {
+                    reuse = std::move(it->data);
+                }
                 drop_checkpoint_entry(slot.server_cached_prompt.checkpoints, it);
             }
 
             auto & cur = slot.server_cached_prompt.checkpoints.emplace_back();
+            cur.data = std::move(reuse);
             server_prompt_checkpoint_update(cur, ctx, slot.id, slot.cache_tokens.n_tokens(), pos_min, pos_max);
             cur.prompt_end = prompt_end;
             cur.is_lcp_root = mark_lcp_root;
