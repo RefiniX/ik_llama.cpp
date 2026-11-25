@@ -717,7 +717,24 @@ static bool iqk_mul_mat_aec(long Nx, long Ny, long ne00,
         if (auto dequant_type = MulMat::is_dequant_better(ggml_type(typeA), Ny); Ny >= 64 && dequant_type != ggml_type(typeA) &&
                 Nx%MulMat::num_rows(dequant_type) == 0 && MulMat::prepare(dequant_type, typeB, ne00, mm, Ny)) {
             constexpr int k_y_step = 64;
-            const int x_step  = std::max(16, MulMat::num_rows(dequant_type));
+            // Tiles of 16 rows reuse each 64-column slice of the activations only 16 times. Take the largest of
+            // 64 / 32 rows that still leaves at least two tiles per thread: Qwen3.8's 320-row hyper-connection
+            // projection with 2048 tokens on 64 threads gets 64-row tiles, prompt processing 1.02-1.027x on an
+            // EPYC 9555, same results. IQK_SMALLNX_X overrides the row count.
+            static int env_x = -1;
+            if (env_x < 0) { const char * e = getenv("IQK_SMALLNX_X"); env_x = e ? atoi(e) : 0; }
+            const int nr_dq = MulMat::num_rows(dequant_type);
+            int x_step = std::max(16, nr_dq);
+            if (env_x > 0) {
+                x_step = std::max(env_x, nr_dq);
+            } else {
+                for (int xs : {64, 32}) {
+                    if (xs > x_step && xs % nr_dq == 0 && ((Nx + xs - 1)/xs)*((Ny + k_y_step - 1)/k_y_step) >= 2*nth) {
+                        x_step = xs;
+                        break;
+                    }
+                }
+            }
             const int ntile_x = (Nx + x_step - 1)/x_step;
             const int ntile_y = (Ny + k_y_step - 1)/k_y_step;
             const int ntile   = ntile_x*ntile_y;
