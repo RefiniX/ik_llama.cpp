@@ -748,7 +748,7 @@ static bool iqk_mul_mat_aec(long Nx, long Ny, long ne00,
             return false;
         }
         const bool is_float = !mm.func16 && (typeA == GGML_TYPE_F32 || typeA == GGML_TYPE_F16 || typeA == GGML_TYPE_BF16);
-        if (int num_rows = is_float ? 1 : MulMat::num_rows(ggml_type(typeA)); Ny <= 16 && (is_float || (num_rows >= 4 && Nx%num_rows == 0))) {
+        if (int num_rows = is_float ? 1 : MulMat::num_rows(ggml_type(typeA)); Ny <= 16 && (is_float || num_rows == 1 || (num_rows >= 4 && Nx%num_rows == 0))) {
             int nunit = Nx/num_rows;
             int nper  = (nunit + nth - 1)/nth;
             int first = ith*nper;
