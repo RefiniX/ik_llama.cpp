@@ -5185,21 +5185,54 @@ static inline void ggml_numa_spin_pause(void) {
 #endif
 }
 
+// wait until flag k of thread i reaches epoch e. Spin, but give the core away now and then: with every core
+// busy a descheduled partner would otherwise only get back when the scheduler preempts the spinner (same
+// policy as ggml_barrier_impl)
+static inline void ggml_dissem_wait(int i, int k, long long e) {
+    int spins = 0;
+    while (atomic_load_explicit(&g_dissem[i][k].v, memory_order_acquire) < e) {
+        ggml_numa_spin_pause();
+        if (++spins == 100000) {
+            spins = 0;
+            sched_yield();
+        }
+    }
+}
+
+// GGML_BARRIER_GROUP=G: two levels for threads that share a last-level cache in groups of G consecutive
+// threads (G = 8 is one CCD of a Zen 4 / Zen 5 EPYC when threads are bound to consecutive cores, e.g.
+// OMP_PROC_BIND=close OMP_PLACES=cores). Dissemination inside the group (flags 0-3), then among the first
+// threads of the groups (flags 4-8), then the group leader releases its group (flag 9). 64 threads on an
+// EPYC 9555: 0.99 us against 1.21 us for the plain dissemination barrier; token generation x1.01.
+static int g_bar_group = -1;
+static void ggml_group_barrier(int i, int n, int G, long long e) {
+    const int c = i / G, j = i % G, base = c*G, nc = (n + G - 1)/G;
+    const int m = c == nc - 1 ? n - base : G;
+    for (int k = 0, d = 1; d < m; ++k, d <<= 1) {
+        atomic_store_explicit(&g_dissem[base + (j + d) % m][k].v, e, memory_order_release);
+        ggml_dissem_wait(i, k, e);
+    }
+    if (j == 0) {
+        for (int k = 4, d = 1; d < nc; ++k, d <<= 1) {
+            atomic_store_explicit(&g_dissem[((c + d) % nc)*G][k].v, e, memory_order_release);
+            ggml_dissem_wait(i, k, e);
+        }
+        atomic_store_explicit(&g_dissem[base][9].v, e, memory_order_release);
+    } else {
+        ggml_dissem_wait(base, 9, e);
+    }
+}
+
 static void ggml_numa_dissem_barrier(void) {
     const int i = tl_bar_ith, n = tl_bar_nth;
     const long long e = ++tl_bar_epoch;
+    if (g_bar_group > 1 && n > g_bar_group && n <= 32*g_bar_group) {
+        ggml_group_barrier(i, n, g_bar_group, e);
+        return;
+    }
     for (int k = 0, d = 1; d < n; ++k, d <<= 1) {
         atomic_store_explicit(&g_dissem[(i + d) % n][k].v, e, memory_order_release);
-        // spin, but give the core away now and then: with every core busy a descheduled partner would
-        // otherwise only get back when the scheduler preempts the spinner (same policy as ggml_barrier_impl)
-        int spins = 0;
-        while (atomic_load_explicit(&g_dissem[i][k].v, memory_order_acquire) < e) {
-            ggml_numa_spin_pause();
-            if (++spins == 100000) {
-                spins = 0;
-                sched_yield();
-            }
-        }
+        ggml_dissem_wait(i, k, e);
     }
 }
 
@@ -5650,6 +5683,11 @@ static void ggml_numa_barrier_setup(int n_threads) {
 
     const char * kind = getenv("GGML_NUMA_BARRIER");
     g_barrier_dissem = !mirror || !(kind && strcmp(kind, "hier") == 0);
+    if (g_bar_group < 0) {
+        const char * g = getenv("GGML_BARRIER_GROUP");
+        g_bar_group = g ? atoi(g) : 0;
+        if (g_bar_group > 16) g_bar_group = 0;  // group flags 0-3 cover at most 16 threads
+    }
     if (g_barrier_dissem) {
         if (n_threads > GGML_DISSEM_MAX_THREADS || (1 << GGML_DISSEM_ROUNDS) < n_threads) {
             g_barrier_dissem = 0;
