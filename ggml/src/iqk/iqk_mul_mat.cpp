@@ -2529,12 +2529,199 @@ size_t iqk_idx_topk_work_buffer_size(const struct ggml_tensor * dst, int nthread
     if (q->ne[2] > 1 && dst->op_params[2] == 0) {
         size += q->ne[2]*iqk_topk_row_bytes(k->ne[1], n_kv) + 64;
     }
+    size += size_t(nthread)*(8 + k_n_bucket)*sizeof(int32_t) + 128;  // per-thread counts of iqk_par_select_row
     if (dst->op_params[2] != 0) {
         const int n_b = n_kv/(int) dst->op_params[1];
         size += n_b * sizeof(float);
         size += ((n_b + 31)/32) * sizeof(uint32_t);
     }
     return size;
+}
+
+// Selection of one query row of the fused indexer top-k on all threads (IQK_INDEXER_TOPK, default 3):
+// expansion of the block scores to cells, bucketing and the lists run on every thread over a slice of the
+// cells; thread 0 only sorts the boundary bucket. Mode 1 returns the same indices in the same order as
+// iqk_bucket_topk. Qwen3.8 adds +65536 to the cells it must keep, so all other scores fall into the last
+// of the 64 buckets and the boundary bucket holds almost every cell (32788 of 33024 at 32k context), which
+// thread 0 still has to partial_sort (~0.5 ms per row and layer). Mode 2 bucketizes the boundary bucket again
+// until the k-th largest value is found; cells of one indexer block share a score, and among cells tied at the
+// boundary it keeps the lowest indices, so the selected set differs from partial_sort's only in which tied
+// cells are kept (the output is in increasing index order). Mode 3 keeps the highest (most recent) indices
+// among the tied. Against full attention (-dsatk 65536, Qwen3.8 at 16k, one token at a time) the three are equally
+// close: mean KLD 0.0735 (partial_sort), 0.0739 (mode 2), 0.0734 (mode 3), +-0.0015. Mode 0 is the original.
+static inline int iqk_indexer_topk_mode() {
+    static int mode = -1;
+    if (mode < 0) { const char * e = getenv("IQK_INDEXER_TOPK"); mode = e ? atoi(e) : 3; }
+    return mode;
+}
+static void iqk_par_select_row(int n_kv, int n_top_k, float * score_c, const float * score_blk, const ggml_tensor * c,
+        const ggml_tensor * m, int iq, int32_t * sorted, int32_t * idx_inf, int32_t * idx_aux, int32_t * counts, int32_t * st_base,
+        int32_t * out, barrier_t barrier, void * barrier_data, int ith, int nth) {
+    const int st_stride = 8 + k_n_bucket;
+    auto st = st_base + ith*st_stride;
+    const int j0 = int(int64_t(n_kv)*ith/nth), j1 = int(int64_t(n_kv)*(ith + 1)/nth);
+    if (score_blk) {
+        iqk_indexer_mask_row(m, iq, j0, j1 - j0, score_c + j0);
+        auto idx = (const int32_t *)c->data;
+        for (int j = j0; j < j1; ++j) score_c[j] += score_blk[idx[j]];
+    }
+    int ng = 0; float mn = INFINITY, mx = -INFINITY;
+    for (int j = j0; j < j1; ++j) {
+        float v = score_c[j];
+        if (v > -INFINITY) { ++ng; mn = std::min(mn, v); mx = std::max(mx, v); }
+    }
+    st[0] = ng; std::memcpy(st + 2, &mn, sizeof(float)); std::memcpy(st + 3, &mx, sizeof(float));
+    barrier(barrier_data);
+    // as in iqk_bucket_topk, min and max start from values[0]
+    int ngood = 0, off = 0;
+    float gmin = score_c[0], gmax = score_c[0];
+    for (int t = 0; t < nth; ++t) {
+        auto s_t = st_base + t*st_stride;
+        if (t == ith) off = ngood;
+        ngood += s_t[0];
+        if (s_t[0] > 0) {
+            float a, b; std::memcpy(&a, s_t + 2, sizeof(float)); std::memcpy(&b, s_t + 3, sizeof(float));
+            gmin = std::min(gmin, a); gmax = std::max(gmax, b);
+        }
+    }
+    if (!(score_c[0] > -INFINITY) || ngood <= n_top_k || gmax - gmin < 1e-6f) {
+        if (ith == 0) {
+            iqk_bucket_topk(n_kv, n_top_k, score_c, sorted, idx_inf, k_n_bucket, counts, idx_aux);
+            std::memcpy(out, sorted, n_top_k*sizeof(int32_t));
+        }
+        barrier(barrier_data);
+        return;
+    }
+    const float av = (k_n_bucket - 0.75f)/(gmin - gmax);
+    const float bv = -av*gmax;
+    const int nsimd = 8*(ngood/8);
+    auto cnt = st + 8;
+    for (int b = 0; b < k_n_bucket; ++b) cnt[b] = 0;
+    int pos = off;
+    for (int j = j0; j < j1; ++j) {
+        float v = score_c[j];
+        if (!(v > -INFINITY)) { idx_aux[j] = -1; continue; }
+        int b;
+        if (pos < nsimd) {
+#if defined __AVX2__ && defined __FMA__
+            // the same per-lane operations as _mm256_fmadd_ps + _mm256_cvtps_epi32 in iqk_bucket_topk
+            b = _mm_cvtss_si32(_mm_fmadd_ss(_mm_set_ss(av), _mm_set_ss(v), _mm_set_ss(bv)));
+#else
+            b = int(av*v + bv);
+#endif
+        } else {
+            b = int(av*v + bv);
+        }
+        b = std::max(0, std::min(b, k_n_bucket - 1));
+        idx_aux[j] = b; ++cnt[b]; ++pos;
+    }
+    barrier(barrier_data);
+    int last_bucket = 0;
+    {
+        int sum = 0;
+        for (; last_bucket < k_n_bucket - 1; ++last_bucket) {
+            for (int t = 0; t < nth; ++t) sum += st_base[t*st_stride + 8 + last_bucket];
+            if (sum >= n_top_k) break;
+        }
+    }
+    int off_h = 0, off_l = 0, tot_h = 0, tot_l = 0;
+    for (int t = 0; t < nth; ++t) {
+        auto c_t = st_base + t*st_stride + 8;
+        int h = 0; for (int b = 0; b < last_bucket; ++b) h += c_t[b];
+        if (t == ith) { off_h = tot_h; off_l = tot_l; }
+        tot_h += h; tot_l += c_t[last_bucket];
+    }
+    const int my_first = off_l, my_n0 = cnt[last_bucket];
+    for (int j = j0; j < j1; ++j) {
+        int b = idx_aux[j];
+        if (b < 0) continue;
+        if (b < last_bucket) sorted[off_h++] = j;
+        else if (b == last_bucket) idx_inf[off_l++] = j;
+    }
+    barrier(barrier_data);
+    if (iqk_indexer_topk_mode() >= 2 && tot_l > 4096) {
+        // refine the boundary bucket; idx_aux[j] = SEL marks the cells taken here
+        const int SEL = k_n_bucket + 1;
+        int need = n_top_k - tot_h;
+        int32_t * my = idx_inf + my_first;   // this thread's candidates, in increasing index order
+        int my_n = my_n0;
+        for (int level = 0; level < 6 && need > 0; ++level) {
+            float lmn = INFINITY, lmx = -INFINITY;
+            for (int i = 0; i < my_n; ++i) { float v = score_c[my[i]]; lmn = std::min(lmn, v); lmx = std::max(lmx, v); }
+            st[0] = my_n; std::memcpy(st + 2, &lmn, sizeof(float)); std::memcpy(st + 3, &lmx, sizeof(float));
+            barrier(barrier_data);
+            int ncand = 0, before = 0; float cmn = INFINITY, cmx = -INFINITY;
+            for (int t = 0; t < nth; ++t) {
+                auto s_t = st_base + t*st_stride;
+                if (t == ith) before = ncand;
+                ncand += s_t[0];
+                if (s_t[0] > 0) {
+                    float a, b; std::memcpy(&a, s_t + 2, sizeof(float)); std::memcpy(&b, s_t + 3, sizeof(float));
+                    cmn = std::min(cmn, a); cmx = std::max(cmx, b);
+                }
+            }
+            barrier(barrier_data);
+            if (ncand <= need) { for (int i = 0; i < my_n; ++i) idx_aux[my[i]] = SEL; need = 0; break; }
+            if (!(cmx > cmn) || level == 5) {
+                // all tied: mode 2 keeps the lowest indices, mode 3 the highest
+                if (iqk_indexer_topk_mode() >= 3) {
+                    const int first_sel = ncand - need;
+                    for (int i = 0; i < my_n; ++i) if (before + i >= first_sel) idx_aux[my[i]] = SEL;
+                } else {
+                    const int take = std::max(0, std::min(my_n, need - before));
+                    for (int i = 0; i < take; ++i) idx_aux[my[i]] = SEL;
+                }
+                need = 0; break;
+            }
+            const float a2 = (k_n_bucket - 0.75f)/(cmn - cmx), b2 = -a2*cmx;
+            for (int b = 0; b < k_n_bucket; ++b) cnt[b] = 0;
+            for (int i = 0; i < my_n; ++i) {
+                int b = int(a2*score_c[my[i]] + b2); b = std::max(0, std::min(b, k_n_bucket - 1)); ++cnt[b];
+            }
+            barrier(barrier_data);
+            int B = 0, above = 0;
+            {
+                int sum = 0;
+                for (; B < k_n_bucket - 1; ++B) {
+                    int cb = 0; for (int t = 0; t < nth; ++t) cb += st_base[t*st_stride + 8 + B];
+                    if (sum + cb >= need) break;
+                    sum += cb;
+                }
+                above = sum;
+            }
+            barrier(barrier_data);
+            int nk = 0;
+            for (int i = 0; i < my_n; ++i) {
+                int jj = my[i]; int b = int(a2*score_c[jj] + b2); b = std::max(0, std::min(b, k_n_bucket - 1));
+                if (b < B) idx_aux[jj] = SEL; else if (b == B) my[nk++] = jj;
+            }
+            my_n = nk; need -= above;
+        }
+        barrier(barrier_data);
+        int my_sel = 0;
+        for (int j = j0; j < j1; ++j) { int b = idx_aux[j]; if (b >= 0 && (b < last_bucket || b == SEL)) ++my_sel; }
+        st[0] = my_sel;
+        barrier(barrier_data);
+        int o = 0; for (int t = 0; t < ith; ++t) o += st_base[t*st_stride];
+        for (int j = j0; j < j1; ++j) {
+            int b = idx_aux[j];
+            if (b >= 0 && (b < last_bucket || b == SEL)) { if (o < n_top_k) out[o] = j; ++o; }
+        }
+        barrier(barrier_data);
+        return;
+    }
+    if (ith == 0) {
+        const int n_extra = n_top_k - tot_h;
+        auto compare = [score_c] (int l, int r) { return score_c[l] > score_c[r]; };
+        if (2*n_extra < tot_l) {
+            std::partial_sort(idx_inf, idx_inf + n_extra, idx_inf + tot_l, compare);
+        } else {
+            std::sort(idx_inf, idx_inf + tot_l, compare);
+        }
+        for (int j = 0; j < n_extra; ++j) sorted[tot_h + j] = idx_inf[j];
+        std::memcpy(out, sorted, n_top_k*sizeof(int32_t));
+    }
+    barrier(barrier_data);
 }
 
 bool iqk_indexer_topk(struct ggml_tensor * dst, void * work_buffer, barrier_t barrier, void * barrier_data, int ith, int nth) {
@@ -2863,6 +3050,23 @@ bool iqk_indexer_topk(struct ggml_tensor * dst, void * work_buffer, barrier_t ba
             }
         }
         barrier(barrier_data);
+        if (iqk_indexer_topk_mode() >= 2 && n_kv >= 64*nth) {
+            // one row after the other, each on all threads (one thread per row leaves the others idle while it
+            // sorts ~1 ms at 32k cells). Only with the refined selection: mode 1 still sorts the boundary bucket on
+            // thread 0, and sorting the rows one after the other is slower than one row per thread
+            auto st_base = (int32_t *)GGML_PAD((uintptr_t)(rows_base + nrows*row_bytes), 64);
+            for (int r = 0; r < nrows; ++r) {
+                auto sc    = row_score(r);
+                auto sc_c  = c ? sc + k->ne[1] : sc;
+                auto srt   = (int32_t *)(sc + k->ne[1] + (c ? n_kv : 0));
+                auto i_inf = srt + n_kv;
+                auto i_aux = i_inf + n_kv;
+                auto cnt   = i_aux + n_kv;
+                iqk_par_select_row(n_kv, n_top_k, sc_c, c ? sc : nullptr, c, m, r, srt, i_inf, i_aux, cnt, st_base,
+                        (int32_t *)((char *)dst->data + dst->nb[1]*r), barrier, barrier_data, ith, nth);
+            }
+            return true;
+        }
         if (ith < nrows) {
             auto sc    = row_score(ith);
             auto sc_c  = c ? sc + k->ne[1] : sc;
@@ -2935,6 +3139,12 @@ bool iqk_indexer_topk(struct ggml_tensor * dst, void * work_buffer, barrier_t ba
                 barrier(barrier_data);
             }
             continue;
+        }
+        if (iqk_indexer_topk_mode() > 0 && q->ne[2] == 1 && nth > 1 && n_kv >= 64*nth) {
+            auto st_base = (int32_t *)GGML_PAD((uintptr_t)(kept + (n_b + 31)/32), 64);
+            iqk_par_select_row(n_kv, n_top_k, score_c, c ? score : nullptr, c, m, iq, sorted, idx_inf, idx_aux, counts, st_base,
+                    (int32_t *)((char *)dst->data + dst->nb[1]*iq), barrier, barrier_data, ith, nth);
+            return true;
         }
         if (ith == 0) {
             if (c) {
