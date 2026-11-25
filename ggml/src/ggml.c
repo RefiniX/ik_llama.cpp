@@ -5190,8 +5190,15 @@ static void ggml_numa_dissem_barrier(void) {
     const long long e = ++tl_bar_epoch;
     for (int k = 0, d = 1; d < n; ++k, d <<= 1) {
         atomic_store_explicit(&g_dissem[(i + d) % n][k].v, e, memory_order_release);
+        // spin, but give the core away now and then: with every core busy a descheduled partner would
+        // otherwise only get back when the scheduler preempts the spinner (same policy as ggml_barrier_impl)
+        int spins = 0;
         while (atomic_load_explicit(&g_dissem[i][k].v, memory_order_acquire) < e) {
             ggml_numa_spin_pause();
+            if (++spins == 100000) {
+                spins = 0;
+                sched_yield();
+            }
         }
     }
 }
@@ -5590,14 +5597,25 @@ int ggml_numa_query_pages(const void * ptr, size_t size, int * counts) {
 
 // Configure the hierarchical barrier for the given thread count. Called single-threaded from
 // ggml_graph_compute before workers start. Allocates the node-local counter lines once.
-// Activates only when NUMA mirroring is on (threads are pinned per node, matching the block split
-// used by ggml_numa_node_for_thread); otherwise leaves the flat barrier in place.
+// Active with NUMA mirroring (threads are pinned per node, matching the block split used by
+// ggml_numa_node_for_thread) and on a machine with a single NUMA node, where it is always the
+// dissemination barrier: 64 threads on one EPYC 9555 (8 CCDs) pass it in 1.2 us against 2.2 us for
+// "#pragma omp barrier", and token generation of a large MoE model runs ~2800 barriers per token
+// (Qwen3.8: x1.09). GGML_NUMA_BARRIER=off keeps the OpenMP / flat barrier on a single node.
+// Other multi-node setups (no mirror) keep the flat barrier.
 static void ggml_numa_barrier_setup(int n_threads) {
-    if (g_state.numa.numa_strategy != GGML_NUMA_STRATEGY_MIRROR || g_state.numa.n_nodes < 2 || n_threads <= 1) {
+    static int single_node = -1;
+    if (single_node < 0) {
+        const char * kind = getenv("GGML_NUMA_BARRIER");
+        single_node = !(kind && strcmp(kind, "off") == 0);
+    }
+    const bool mirror = g_state.numa.numa_strategy == GGML_NUMA_STRATEGY_MIRROR && g_state.numa.n_nodes >= 2;
+    const bool one_node = g_state.numa.n_nodes <= 1 && single_node;
+    if (n_threads <= 1 || !(mirror || one_node)) {
         g_numa_barrier.active = 0;
         return;
     }
-    const int n = (int) g_state.numa.n_nodes;
+    const int n = mirror ? (int) g_state.numa.n_nodes : 1;
     if (g_numa_barrier.node[0] == NULL) {
         for (int k = 0; k < n; ++k) {
             // node-local so the intra-node sync never crosses the interconnect (mmap is zeroed)
@@ -5631,7 +5649,7 @@ static void ggml_numa_barrier_setup(int n_threads) {
     g_numa_barrier.active = 1;
 
     const char * kind = getenv("GGML_NUMA_BARRIER");
-    g_barrier_dissem = !(kind && strcmp(kind, "hier") == 0);
+    g_barrier_dissem = !mirror || !(kind && strcmp(kind, "hier") == 0);
     if (g_barrier_dissem) {
         if (n_threads > GGML_DISSEM_MAX_THREADS || (1 << GGML_DISSEM_ROUNDS) < n_threads) {
             g_barrier_dissem = 0;
