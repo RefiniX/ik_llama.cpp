@@ -5185,12 +5185,33 @@ static inline void ggml_numa_spin_pause(void) {
 #endif
 }
 
+// Weight prefetch while waiting at the barrier (see ggml_pf_setup): ranges of the next weight matrix that
+// this thread will compute, issued one cache line per spin so that a full miss queue does not delay
+// noticing the release.
+#define GGML_PF_MAXR 4
+static GGML_THREAD_LOCAL const char * tl_pf_b[GGML_PF_MAXR];
+static GGML_THREAD_LOCAL const char * tl_pf_e[GGML_PF_MAXR];
+static GGML_THREAD_LOCAL int tl_pf_n = 0, tl_pf_i = 0;
+static inline void ggml_pf_step(void) {
+    while (tl_pf_i < tl_pf_n) {
+        if (tl_pf_b[tl_pf_i] >= tl_pf_e[tl_pf_i]) { ++tl_pf_i; continue; }
+#if defined(__SSE__)
+        _mm_prefetch(tl_pf_b[tl_pf_i], _MM_HINT_T1);
+#elif defined(__GNUC__)
+        __builtin_prefetch(tl_pf_b[tl_pf_i], 0, 2);
+#endif
+        tl_pf_b[tl_pf_i] += 64;
+        return;
+    }
+}
+
 // wait until flag k of thread i reaches epoch e. Spin, but give the core away now and then: with every core
 // busy a descheduled partner would otherwise only get back when the scheduler preempts the spinner (same
 // policy as ggml_barrier_impl)
 static inline void ggml_dissem_wait(int i, int k, long long e) {
     int spins = 0;
     while (atomic_load_explicit(&g_dissem[i][k].v, memory_order_acquire) < e) {
+        if (tl_pf_i < tl_pf_n) ggml_pf_step();
         ggml_numa_spin_pause();
         if (++spins == 100000) {
             spins = 0;
@@ -31835,6 +31856,100 @@ struct ggml_cplan ggml_graph_plan(const struct ggml_cgraph * cgraph, int n_threa
     return cplan;
 }
 
+
+// While a thread waits at the barrier after a node, the memory bus is mostly idle (small ops run on a
+// few threads, the others wait for the slowest). Look ahead to the next node that reads weights and
+// prefetch into L2 the rows this thread will compute there, following the iqk split: an even ceil split
+// of the rows for MUL_MAT, a floor split for FUSED_UP_GATE, and the one-token MoE split once the expert
+// ids are known (ggml_moe_flat_split). Qwen3.8 on an EPYC 9555: one token 1.09x, MTP n6 +2% with batches
+// of up to 3 tokens (larger verification batches get slower). Only with the dissemination barrier, where
+// the prefetches are issued. GGML_PF=0 turns it off, GGML_PF_KB caps the bytes per thread (1024),
+// GGML_PF_NB the batch size (3).
+static int g_pf = -1, g_pf_kb = 1024, g_pf_nb = 3;
+static GGML_THREAD_LOCAL int tl_pf_target = -1;
+static void ggml_pf_add(const char * b, size_t n, size_t * budget) {
+    if (n > *budget) n = *budget;
+    if (n == 0 || tl_pf_n >= GGML_PF_MAXR) return;
+    tl_pf_b[tl_pf_n] = (const char *)((uintptr_t)b & ~(uintptr_t)63);
+    tl_pf_e[tl_pf_n] = b + n;
+    ++tl_pf_n;
+    *budget -= n;
+}
+static void ggml_pf_setup(const struct ggml_cgraph * cg, int from, int ith, int nth) {
+    int j = from;
+    for (; j < cg->n_nodes && j < from + 64; ++j) {
+        const enum ggml_op op = cg->nodes[j]->op;
+        if (op == GGML_OP_MUL_MAT || op == GGML_OP_MUL_MAT_ID || op == GGML_OP_MOE_FUSED_UP_GATE || op == GGML_OP_FUSED_UP_GATE) break;
+    }
+    if (j >= cg->n_nodes || j >= from + 64 || j == tl_pf_target) return;
+    const struct ggml_tensor * t = cg->nodes[j];
+    size_t budget = (size_t)g_pf_kb << 10;
+    const int node = ggml_numa_node_for_thread(ith, nth);
+    if (t->op == GGML_OP_MUL_MAT || t->op == GGML_OP_FUSED_UP_GATE) {
+        const struct ggml_tensor * w = t->src[0];
+        tl_pf_target = j; tl_pf_n = tl_pf_i = 0;
+        if (w->op != GGML_OP_NONE || w->ne[2] != 1 || w->ne[3] != 1 || t->src[t->op == GGML_OP_MUL_MAT ? 1 : 2]->ne[1] > 16) return;
+        const int64_t Nx = w->ne[1];
+        int64_t r0, r1;
+        if (t->op == GGML_OP_MUL_MAT) {
+            const int64_t rpu = ggml_cpu_mul_mat_rows_per_unit(w->type);
+            const int64_t nper = (Nx/rpu + nth - 1)/nth;
+            r0 = MIN(Nx, ith*nper*rpu); r1 = MIN(Nx, r0 + nper*rpu);
+        } else {
+            r0 = Nx*ith/nth; r1 = Nx*(ith + 1)/nth;
+        }
+        const int nw = t->op == GGML_OP_FUSED_UP_GATE ? 2 : 1;
+        for (int q = 0; q < nw; ++q) {
+            const struct ggml_tensor * wq = t->src[q];
+            const char * data = (const char *) ggml_numa_tensor_data(wq, node);
+            ggml_pf_add(data + r0*wq->nb[1], (size_t)(r1 - r0)*wq->nb[1], &budget);
+        }
+        return;
+    }
+    // MoE: only with the one-token split, and only once the expert ids are computed (not in [from, j))
+    const struct ggml_tensor * ids = t->src[t->op == GGML_OP_MUL_MAT_ID ? 2 : 3];
+    if (!ggml_moe_flat_split(ids->ne[1])) { tl_pf_target = j; tl_pf_n = tl_pf_i = 0; return; }
+    for (int k = from; k < j; ++k) {
+        const struct ggml_tensor * n = cg->nodes[k];
+        if (n == ids || n->view_src == ids || ids->view_src == n || (ids->view_src && ids->view_src == n->view_src)) return;
+    }
+    const struct ggml_tensor * w0 = t->src[0];
+    const struct ggml_tensor * w1 = t->op == GGML_OP_MOE_FUSED_UP_GATE ? t->src[1] : NULL;
+    const int64_t nr0 = (t->op == GGML_OP_MOE_FUSED_UP_GATE && !w1) ? w0->ne[1]/2 : w0->ne[1];
+    const int64_t rpu = ggml_cpu_mul_mat_rows_per_unit(w0->type);
+    const int64_t upe = nr0/rpu;
+    int sel[64]; int ns = 0;
+    for (int i = 0; i < (int) ids->ne[0] && ns < 64; ++i) {  // selected experts in increasing order, as the split counts them
+        const int32_t a = ((const int32_t *) ids->data)[i];
+        if (a < 0 || a >= w0->ne[2]) continue;
+        int k = ns;
+        while (k > 0 && sel[k-1] > a) { sel[k] = sel[k-1]; --k; }
+        if (k > 0 && sel[k-1] == a) { for (int m = k; m < ns; ++m) sel[m] = sel[m+1]; continue; }
+        sel[k] = a; ++ns;
+    }
+    const int64_t U = upe*ns;
+    int64_t u0 = U*ith/nth; const int64_t u1 = U*(ith + 1)/nth;
+    tl_pf_target = j; tl_pf_n = tl_pf_i = 0;
+    const char * d0 = (const char *) ggml_numa_tensor_data(w0, node);
+    const char * d1 = w1 ? (const char *) ggml_numa_tensor_data(w1, node) : NULL;
+    for (int k = 0; k < ns && u0 < u1; ++k) {
+        const int64_t e0 = k*upe, e1 = e0 + upe;
+        if (u0 >= e1) continue;
+        const int64_t a1 = MIN(u1, e1);
+        const int64_t r0 = (u0 - e0)*rpu, nr = (a1 - u0)*rpu;
+        const char * base = d0 + sel[k]*w0->nb[2];
+        if (t->op == GGML_OP_MOE_FUSED_UP_GATE) {
+            const char * up   = d1 ? base : base + w0->nb[2]/2;
+            const char * gate = d1 ? d1 + sel[k]*w1->nb[2] : base;
+            ggml_pf_add(up   + r0*w0->nb[1], nr*w0->nb[1], &budget);
+            ggml_pf_add(gate + r0*w0->nb[1], nr*w0->nb[1], &budget);
+        } else {
+            ggml_pf_add(base + r0*w0->nb[1], nr*w0->nb[1], &budget);
+        }
+        u0 = a1;
+    }
+}
+
 static thread_ret_t ggml_graph_compute_thread(void * data) {
     struct ggml_compute_state * state = (struct ggml_compute_state *) data;
 
@@ -31865,6 +31980,14 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
     tl_bar_ith   = state->ith;
     tl_bar_nth   = state->shared->n_threads;
     tl_bar_epoch = g_dissem_base;
+    tl_pf_target = -1; tl_pf_n = tl_pf_i = 0;
+    if (g_pf < 0) {  // read once; a concurrent first read by several threads gets the same values
+        const char * e = getenv("GGML_PF_KB"); if (e) g_pf_kb = atoi(e);
+        e = getenv("GGML_PF_NB"); if (e) g_pf_nb = atoi(e);
+        e = getenv("GGML_PF"); g_pf = e ? atoi(e) : 1;
+    }
+    const bool pf_on = g_pf && g_numa_barrier.active && g_barrier_dissem && state->shared->n_batch <= g_pf_nb &&
+                       state->shared->n_threads > 1;
 
     for (int node_n = 0; node_n < cgraph->n_nodes; node_n++) {
         struct ggml_tensor * node = cgraph->nodes[node_n];
@@ -31884,6 +32007,7 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
             state->shared->ec = GGML_STATUS_ABORTED;
         }
 
+        if (pf_on) ggml_pf_setup(cgraph, node_n + 1, state->ith, state->shared->n_threads);
         ggml_barrier(state->shared);
 
         if (state->shared->ec != GGML_STATUS_SUCCESS) {
