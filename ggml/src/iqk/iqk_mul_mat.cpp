@@ -635,6 +635,11 @@ extern "C" IQK_API int iqk_dequant_type(int type, int Ny) {
     return MulMat::is_dequant_better(ggml_type(type), Ny);
 }
 
+// Rows per work unit of the matmul kernels for this weight type (row-interleaved repacked types: 4, 8, 16).
+extern "C" IQK_API int iqk_num_rows(int type) {
+    return MulMat::num_rows(ggml_type(type));
+}
+
 template <typename Work>
 static void split_units_and_columns(int nunit, int nrow, int Ny, int max_units, bool split_y, int ith, int nth, const Work& work) {
     constexpr int k_y_blk = 8;
@@ -3313,6 +3318,10 @@ extern "C" IQK_API bool iqk_mul_mat_moe(long, long, long, int, int, const void *
         const void *, int, int) {
     GGML_ABORT("Unsupported CPU. You may need to manually set compilation flags\n");
     return false;
+}
+
+extern "C" IQK_API int iqk_num_rows(int /*type*/) {
+    return 1;
 }
 
 extern "C" IQK_API bool iqk_moe_fused_up_gate(long /*Nx*/, long /*Ny*/, long /*ne00*/, int /*ne11*/, int /*unary_op*/,
