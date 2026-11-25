@@ -20009,6 +20009,18 @@ static int ggml_compute_forward_mul_mat(
 
 // ggml_compute_forward_mul_mat_id
 
+// One token: lay the rows of all selected experts end to end and give each thread an equal contiguous share,
+// so a thread reads one or two long runs instead of a short piece of every expert (64 threads, 10 experts of
+// 640 rows: 10 rows = 13.6 KB per expert and matrix). Qwen3.8 on an EPYC 9555: token generation 1.04x against
+// splitting every expert over all threads, the same as GGML_EXPERT_CHUNKING; it also makes the rows a thread
+// will compute known before the op runs (the weight prefetch uses that). Off with NUMA mirroring on several
+// nodes, where the expert rows are placed per node; GGML_MOE_FLAT=0 turns it off.
+static int g_moe_flat = -1;
+static inline bool ggml_moe_flat_split(int64_t n_tokens) {
+    if (g_moe_flat < 0) { const char * e = getenv("GGML_MOE_FLAT"); g_moe_flat = e ? atoi(e) : 1; }
+    return g_moe_flat && n_tokens == 1 && !(ggml_numa_mirror_active() && ggml_numa_node_count() > 1);
+}
+
 static void ggml_compute_forward_mul_mat_id(
         const struct ggml_compute_params * params,
               struct ggml_tensor * dst) {
@@ -20132,6 +20144,34 @@ static void ggml_compute_forward_mul_mat_id(
     ggml_barrier(params->shared);
 
 #if GGML_USE_IQK_MULMAT
+    if (ne13 == 1 && dst->type == GGML_TYPE_F32 && ggml_moe_flat_split(ids->ne[1])) {
+        const void * wdata_mm    = (src1->type == vec_dot_type) ? src1->data : params->wdata;
+        const size_t row_size_mm = ggml_row_size(vec_dot_type, ne10);
+        const int64_t rpu = ggml_cpu_mul_mat_rows_per_unit(type);
+        const int64_t upe = ne01/rpu;
+        int n_active = 0;
+        for (int a = 0; a < n_as; ++a) n_active += matrix_row_counts[a] > 0;
+        const int64_t U = upe*n_active;
+        int64_t u0 = U*ith/nth;
+        const int64_t u1 = U*(ith + 1)/nth;
+        int64_t e0 = 0;
+        for (int cur_a = 0; cur_a < n_as && u0 < u1; ++cur_a) {
+            if (matrix_row_counts[cur_a] == 0) continue;
+            const int64_t e1 = e0 + upe;
+            if (u0 < e1) {
+                const int64_t a1 = MIN(u1, e1);
+                const int64_t r0 = (u0 - e0)*rpu, nr = (a1 - u0)*rpu;
+                if (!iqk_mul_mat_moe(nr, matrix_row_counts[cur_a], ne00, ne11,
+                            src0->type, src0_data + cur_a*nb02 + r0*nb01, nb01,
+                            vec_dot_type, (const char *)wdata_mm, row_size_mm,
+                            (float *)dst->data + r0, nb1, nb2,
+                            matrix_rows + cur_a*ne12, 0, 1)) GGML_ABORT("fatal error");
+                u0 = a1;
+            }
+            e0 = e1;
+        }
+        return;
+    }
 #if defined GGML_EXPERT_CHUNKING
     if (ne13 == 1 && dst->type == GGML_TYPE_F32) {
         const void * wdata_mm    = (src1->type == vec_dot_type) ? src1->data : params->wdata;
@@ -20464,6 +20504,55 @@ static void ggml_compute_forward_mul_mat_id_up_gate(
                 matrix_row_counts[i02] += 1;
             }
         }
+    }
+
+    if (ggml_moe_flat_split(ids->ne[1])) {
+        ggml_barrier(params->shared);
+        const float limit = *(const float *)(dst->op_params + 1);
+        const float situ_beta = *(const float *)(dst->op_params + 2);
+        const float situ_beta_linear = *(const float *)(dst->op_params + 3);
+        const void * wdata    = (src1->type == vec_dot_type) ? src1->data : params->wdata;
+        const size_t row_size = ggml_row_size(vec_dot_type, ne10);
+        const int64_t nr0 = src0_2 ? ne01 : ne01/2;
+        const int64_t rpu = ggml_cpu_mul_mat_rows_per_unit(type);
+        const int64_t upe = nr0/rpu;
+        int n_active = 0;
+        for (int a = 0; a < n_as; ++a) n_active += matrix_row_counts[a] > 0;
+        const int64_t U = upe*n_active;
+        int64_t u0 = U*ith/nth;
+        const int64_t u1 = U*(ith + 1)/nth;
+        int64_t e0 = 0;
+        for (int cur_a = 0; cur_a < n_as && u0 < u1; ++cur_a) {
+            if (matrix_row_counts[cur_a] == 0) continue;
+            const int64_t e1 = e0 + upe;
+            if (u0 < e1) {
+                const int64_t a1 = MIN(u1, e1);
+                const int64_t r0 = (u0 - e0)*rpu, nr = (a1 - u0)*rpu;
+                const char *src0_1_cur, *src0_2_cur, *up_b_cur = NULL, *gate_b_cur = NULL;
+                if (src0_2) {
+                    src0_1_cur = src0_1_data + cur_a*nb02;
+                    src0_2_cur = src0_2_data + cur_a*nb02;
+                    up_b_cur   = up_b   ? up_b_data   + cur_a*nb41 : NULL;
+                    gate_b_cur = gate_b ? gate_b_data + cur_a*nb51 : NULL;
+                } else {
+                    src0_2_cur = src0_1_data + cur_a*nb02;
+                    src0_1_cur = src0_2_cur + nb02/2;
+                    if (up_b) {
+                        gate_b_cur = up_b_data + cur_a*nb41;
+                        up_b_cur   = gate_b_cur + nb41/2;
+                    }
+                }
+                if (!iqk_moe_fused_up_gate(nr, matrix_row_counts[cur_a], ne00, ne11, dst->op_params[0],
+                            type, src0_1_cur + r0*nb01, src0_2_cur + r0*nb01, nb01,
+                            vec_dot_type, (const char *)wdata, row_size,
+                            up_b_cur ? up_b_cur + r0*sizeof(float) : NULL, gate_b_cur ? gate_b_cur + r0*sizeof(float) : NULL,
+                            (float *)dst->data + r0, nb1, nb2,
+                            matrix_rows + cur_a*ne12, limit, situ_beta, situ_beta_linear, 0, 1)) GGML_ABORT("fatal error");
+                u0 = a1;
+            }
+            e0 = e1;
+        }
+        return;
     }
 
 #if defined GGML_EXPERT_CHUNKING
