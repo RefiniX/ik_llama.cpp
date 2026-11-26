@@ -649,6 +649,11 @@ bool server_slot::need_embd() const {
     return embedding || (uses_mtp() && common_speculative_needs_all_target_hidden(spec));
 }
 
+bool server_slot::need_prompt_outputs() const {
+    // MTP alone does not need prompt logits when the target keeps every hidden row
+    return embedding || (need_embd() && !llama_model_mtp_hidden_all_rows(llama_get_model(ctx)));
+}
+
 bool server_slot::uses_mtp() const {
     return params.speculative.has_stage_type(COMMON_SPECULATIVE_TYPE_MTP);
 }
@@ -4736,7 +4741,7 @@ void server_context::batch_pending_prompt(const int32_t n_ubatch, const int32_t 
                     }
 
                     int p0 = system_tokens.size() + slot.cache_tokens.pos_next();
-                    common_batch_add(batch, cur_tok, p0, { slot.id }, slot.need_embd());
+                    common_batch_add(batch, cur_tok, p0, { slot.id }, slot.need_prompt_outputs());
 
                     slot.cache_tokens.push_back(cur_tok);
 
@@ -5551,7 +5556,7 @@ void server_context::process_batch_tokens(int32_t & n_batch) {
             const int tok_idx = slot.i_batch - i;
 
             if (slot.uses_mtp() && slot.n_decoded == 0) {
-                const int out_idx = batch_out_index(slot.i_batch);
+                const int out_idx = llama_model_mtp_hidden_all_rows(model) ? tok_idx : batch_out_index(slot.i_batch);
                 (void) common_speculative_capture_output_hidden(slot.spec, ctx, out_idx, slot.id, slot.n_past);
             }
 

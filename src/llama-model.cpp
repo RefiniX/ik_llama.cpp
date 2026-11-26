@@ -3322,6 +3322,10 @@ bool llama_model_is_qwen35_family(const llama_model * model) {
     return model && (model->arch == LLM_ARCH_QWEN35 || model->arch == LLM_ARCH_QWEN35MOE);
 }
 
+bool llama_model_mtp_hidden_all_rows(const struct llama_model * model) {
+    return llm_arch_mtp_hidden_all_rows(model->arch);
+}
+
 enum llama_mtp_package llama_model_mtp_package(const llama_model * model) {
     if (!model) {
         return LLAMA_MTP_PACKAGE_INVALID;

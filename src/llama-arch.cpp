@@ -487,6 +487,11 @@ bool llm_arch_is_dflash_family(const llm_arch & arch) {
     return arch == LLM_ARCH_DFLASH || arch == LLM_ARCH_DFLASH2 || arch == LLM_ARCH_DFLASH_DRAFT;
 }
 
+bool llm_arch_mtp_hidden_all_rows(const llm_arch & arch) {
+    // the graph emits the MTP hidden rows for every batch position, before inp_out_ids
+    return arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_QWEN4EXP;
+}
+
 bool llm_arch_requires_all_graph_output_rows(const llm_arch & arch) {
     return arch == LLM_ARCH_DFLASH2;
 }
