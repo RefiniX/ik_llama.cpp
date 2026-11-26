@@ -669,6 +669,7 @@ bool llm_arch_uses_qnext_state_layout(const llm_arch & arch);
 bool llm_arch_is_dflash_family(const llm_arch & arch);
 // DFlash2 consumes every anchor/mask row to construct its selector lattice
 bool llm_arch_requires_all_graph_output_rows(const llm_arch & arch);
+bool llm_arch_mtp_hidden_all_rows(const llm_arch & arch);
 
 llm_tensor llm_tensor_type(llm_arch arch, const std::string & tensor_name, int il);
 

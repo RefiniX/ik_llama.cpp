@@ -1772,6 +1772,10 @@ LLAMA_API struct llama_grammar* llama_sampler_init_grammar_lazy_patterns(
 
     LLAMA_API enum llama_mtp_package llama_model_mtp_package(const struct llama_model * model);
 
+    // true when the MTP target hidden state of every batch position is kept whatever batch.logits says,
+    // so only the rows that are sampled need to be flagged
+    LLAMA_API bool llama_model_mtp_hidden_all_rows(const struct llama_model * model);
+
     LLAMA_API uint32_t llama_model_mtp_feature_width(const struct llama_model * model);
 
     LLAMA_API bool llama_model_step35_has_nextn_weights(const struct llama_model * model);
