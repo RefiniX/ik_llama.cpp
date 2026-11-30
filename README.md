@@ -1,3 +1,5 @@
+> **This fork branch** carries CPU performance patches on top of ik_llama.cpp `c9643aeb` (`numa-mirror-c9643aeb` also adds NUMA mirroring). See [PATCHES.md](PATCHES.md) for what each patch does, measurements on a dual-socket Xeon and a single-socket EPYC 9555, known issues, and which earlier patches upstream now covers. Prepared with AI assistance (Claude Code). My own patches are free to take with no attribution; two are other people's work under MIT, credited in PATCHES.md.
+
 # ik_llama.cpp: llama.cpp fork with better CPU performance
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://opensource.org/licenses/MIT)
