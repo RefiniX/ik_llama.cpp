@@ -13019,9 +13019,9 @@ static bool dsv4_stream_offset_size(const struct ggml_tensor * tensor, uint32_t 
 }
 
 // TODO: replace all non-fatal assertions with returned errors or exceptions
-// The large host copies of a state save / restore into / from memory, run together on a few threads. One thread
-// copies about 3 GB/s here (interleaved NUMA memory, fresh destination pages), and a context checkpoint of a
-// hybrid model is 60-120 MiB, taken at least twice per request. The bytes are the same as copying one by one.
+// The large host copies of a state save / restore into / from memory, run together on the compute threads. One
+// thread copies about 3 GB/s here (interleaved NUMA memory, fresh destination pages), and a context checkpoint of
+// a hybrid model is 60-120 MiB, taken at least twice per request. The bytes are the same as copying one by one.
 struct llama_state_copies {
     static constexpr size_t k_min_size = 256*1024;
     struct job { uint8_t * dst; const uint8_t * src; size_t size; };
@@ -13038,25 +13038,12 @@ struct llama_state_copies {
     }
     void run() {
         if (jobs.empty()) return;
-        const int nth = (int) std::min<size_t>(8, std::max<size_t>(1, total/(8u << 20)));
-        auto work = [this, nth] (int ith) {
-            const size_t per = (total + nth - 1)/nth;
-            const size_t b = per*ith, e = std::min(total, b + per);
-            size_t off = 0;
-            for (const auto & j : jobs) {
-                const size_t jb = off, je = off + j.size;
-                off = je;
-                const size_t lo = std::max(b, jb), hi = std::min(e, je);
-                if (lo < hi) memcpy(j.dst + (lo - jb), j.src + (lo - jb), hi - lo);
-            }
-        };
-        if (nth == 1) {
-            work(0);
-        } else {
-            std::vector<std::thread> workers;
-            for (int t = 1; t < nth; ++t) workers.emplace_back(work, t);
-            work(0);
-            for (auto & w : workers) w.join();
+        // the thread team of the last graph compute (this is the thread that runs it); one by one without one
+        std::vector<ggml_host_copy_range> items;
+        items.reserve(jobs.size());
+        for (const auto & j : jobs) items.push_back({ j.dst, j.src, j.size });
+        if (!ggml_parallel_host_copy(items.data(), (int) items.size())) {
+            for (const auto & j : jobs) memcpy(j.dst, j.src, j.size);
         }
         jobs.clear();
         total = 0;
