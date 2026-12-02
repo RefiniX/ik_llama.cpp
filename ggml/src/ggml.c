@@ -19172,6 +19172,69 @@ static void ggml_compute_forward_fused_norm(
 
 // ggml_compute_forward_group_rms_norm
 
+// Sum of x[i]*x[i] (squares rounded to float as before) accumulated in double.
+// A single chain of dependent double adds costs ~4 cycles per element, which is noticeable for
+// wide single rows (e.g. GLM-5.3 hyper-connection norm: 16384 wide, one row per token).
+// Independent SIMD accumulators remove the dependency; the result can differ from the sequential
+// sum only in the last bits of a double, so the float mean is (almost always) unchanged.
+static inline ggml_float ggml_sum_sq_f32_f64_block(int64_t n, const float * x) {
+    int64_t i = 0;
+    ggml_float sum = 0.0;
+#if defined(__AVX512F__)
+    __m512d acc0 = _mm512_setzero_pd(), acc1 = _mm512_setzero_pd();
+    __m512d acc2 = _mm512_setzero_pd(), acc3 = _mm512_setzero_pd();
+    for (; i + 32 <= n; i += 32) {
+        __m512 a = _mm512_loadu_ps(x + i);
+        __m512 b = _mm512_loadu_ps(x + i + 16);
+        a = _mm512_mul_ps(a, a);
+        b = _mm512_mul_ps(b, b);
+        acc0 = _mm512_add_pd(acc0, _mm512_cvtps_pd(_mm512_castps512_ps256(a)));
+        acc1 = _mm512_add_pd(acc1, _mm512_cvtps_pd(_mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(a), 1))));
+        acc2 = _mm512_add_pd(acc2, _mm512_cvtps_pd(_mm512_castps512_ps256(b)));
+        acc3 = _mm512_add_pd(acc3, _mm512_cvtps_pd(_mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(b), 1))));
+    }
+    sum = _mm512_reduce_add_pd(_mm512_add_pd(_mm512_add_pd(acc0, acc1), _mm512_add_pd(acc2, acc3)));
+#elif defined(__AVX2__)
+    __m256d acc0 = _mm256_setzero_pd(), acc1 = _mm256_setzero_pd();
+    __m256d acc2 = _mm256_setzero_pd(), acc3 = _mm256_setzero_pd();
+    for (; i + 16 <= n; i += 16) {
+        __m256 a = _mm256_loadu_ps(x + i);
+        __m256 b = _mm256_loadu_ps(x + i + 8);
+        a = _mm256_mul_ps(a, a);
+        b = _mm256_mul_ps(b, b);
+        acc0 = _mm256_add_pd(acc0, _mm256_cvtps_pd(_mm256_castps256_ps128(a)));
+        acc1 = _mm256_add_pd(acc1, _mm256_cvtps_pd(_mm256_extractf128_ps(a, 1)));
+        acc2 = _mm256_add_pd(acc2, _mm256_cvtps_pd(_mm256_castps256_ps128(b)));
+        acc3 = _mm256_add_pd(acc3, _mm256_cvtps_pd(_mm256_extractf128_ps(b, 1)));
+    }
+    __m256d acc = _mm256_add_pd(_mm256_add_pd(acc0, acc1), _mm256_add_pd(acc2, acc3));
+    __m128d h = _mm_add_pd(_mm256_castpd256_pd128(acc), _mm256_extractf128_pd(acc, 1));
+    sum = _mm_cvtsd_f64(_mm_add_sd(h, _mm_unpackhi_pd(h, h)));
+#endif
+    for (; i < n; ++i) {
+        sum += (ggml_float)(x[i] * x[i]);
+    }
+    return sum;
+}
+
+// The row is summed in fixed blocks, added in block order, so that one row split over several threads
+// (below) gives exactly the same sum as one thread, independent of the thread count.
+#define GGML_RMS_NORM_BLOCK 1024
+static inline ggml_float ggml_sum_sq_f32_f64(int64_t n, const float * x) {
+    ggml_float sum = 0.0;
+    for (int64_t i = 0; i < n; i += GGML_RMS_NORM_BLOCK) {
+        sum += ggml_sum_sq_f32_f64_block(MIN(GGML_RMS_NORM_BLOCK, n - i), x + i);
+    }
+    return sum;
+}
+
+// Work buffer for a few wide rows split over all threads (0 = rows are split over threads as usual).
+static size_t ggml_rms_norm_split_size(const struct ggml_tensor * src0, int nth) {
+    const int64_t nr = ggml_nrows(src0), nblk = (src0->ne[0] + GGML_RMS_NORM_BLOCK - 1)/GGML_RMS_NORM_BLOCK;
+    if (src0->type != GGML_TYPE_F32 || nr*2 > nth || nblk < 4 || !ggml_is_contiguous_1(src0)) return 0;
+    return nr*nblk*sizeof(ggml_float);
+}
+
 static void ggml_compute_forward_rms_norm_f32(
         const struct ggml_compute_params * params,
         struct ggml_tensor * dst) {
@@ -19192,8 +19255,37 @@ static void ggml_compute_forward_rms_norm_f32(
 
     GGML_ASSERT(eps > 0.0f);
 
-    // TODO: optimize
     const int64_t nr = ne01*ne02*ne03;
+
+    // Few wide rows (token generation): block sums over all threads, then every thread scales its part.
+    const size_t split_size = ggml_rms_norm_split_size(src0, nth);
+    if (split_size && params->wdata && params->wsize >= split_size && ggml_are_same_shape(src0, dst) && ggml_is_contiguous_1(dst)) {
+        const int64_t nblk = (ne00 + GGML_RMS_NORM_BLOCK - 1)/GGML_RMS_NORM_BLOCK;
+        ggml_float * part = (ggml_float *)params->wdata;
+        for (int64_t t = ith; t < nr*nblk; t += nth) {
+            const int64_t ir = t/nblk, ib = t - ir*nblk;
+            const int64_t i03 = ir/(ne02*ne01), i02 = (ir - i03*ne02*ne01)/ne01, i01 = ir - i03*ne02*ne01 - i02*ne01;
+            const float * x = (const float *)((const char *)src0->data + i01*nb01 + i02*nb02 + i03*nb03) + ib*GGML_RMS_NORM_BLOCK;
+            part[t] = ggml_sum_sq_f32_f64_block(MIN(GGML_RMS_NORM_BLOCK, ne00 - ib*GGML_RMS_NORM_BLOCK), x);
+        }
+        ggml_barrier(params->shared);
+        const int tpr = nth/nr;
+        const int64_t ir = ith/tpr;
+        if (ir >= nr) return;
+        const int t = ith - ir*tpr;
+        ggml_float sum = 0.0;
+        for (int64_t ib = 0; ib < nblk; ++ib) sum += part[ir*nblk + ib];
+        const float mean  = sum/ne00;
+        const float scale = 1.0f/sqrtf(mean + eps);
+        const int64_t i03 = ir/(ne02*ne01), i02 = (ir - i03*ne02*ne01)/ne01, i01 = ir - i03*ne02*ne01 - i02*ne01;
+        const int64_t j0 = 16*((ne00/16)*t/tpr), j1 = t == tpr - 1 ? ne00 : 16*((ne00/16)*(t + 1)/tpr);
+        const float * x = (const float *)((const char *)src0->data + i01*nb01 + i02*nb02 + i03*nb03);
+        float * y = (float *)((char *)dst->data + i01*nb1 + i02*nb2 + i03*nb3);
+        memcpy(y + j0, x + j0, (j1 - j0)*sizeof(float));
+        ggml_vec_scale_f32(j1 - j0, y + j0, scale);
+        return;
+    }
+
     for (int64_t ir = ith; ir < nr; ir += nth) {
         const int64_t i03 = ir/(ne02*ne01);
         const int64_t i02 = (ir - i03*ne02*ne01)/ne01;
@@ -19201,10 +19293,7 @@ static void ggml_compute_forward_rms_norm_f32(
 
         const float * x = (float *) ((char *) src0->data + i01*nb01 + i02*nb02 + i03*nb03);
 
-        ggml_float sum = 0.0;
-        for (int64_t i00 = 0; i00 < ne00; i00++) {
-            sum += (ggml_float)(x[i00] * x[i00]);
-        }
+        const ggml_float sum = ggml_sum_sq_f32_f64(ne00, x);
 
         const float mean = sum/ne00;
 
@@ -32506,6 +32595,10 @@ struct ggml_cplan ggml_graph_plan(const struct ggml_cgraph * cgraph, int n_threa
                     } else {
                         GGML_ABORT("fatal error");
                     }
+                } break;
+            case GGML_OP_RMS_NORM:
+                {
+                    cur = ggml_rms_norm_split_size(node->src[0], n_tasks);
                 } break;
             case GGML_OP_CONV_TRANSPOSE_2D:
                 {
