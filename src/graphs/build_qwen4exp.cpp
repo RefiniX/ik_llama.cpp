@@ -47,7 +47,11 @@ static ggml_tensor * qwen4exp_hc_mix(
     cb(xn, "hc_norm", il);
 
     ggml_tensor * lo;
-    ggml_tensor * w_both = inject && nt == 1 ? w_down->view_src : nullptr;
+    // Stored as one tensor: one matmul for the hc_down and hc_inject rows (#3109 does it for 1 token). Up to 16
+    // tokens (MTP drafts and verification) as well, same results. From 64 tokens iqk converts the 256-row hc_down
+    // alone to Q8_0_R16 (its row count is a multiple of 16, the 260-row pair is not) and the hc gate amplifies the
+    // different activation rounding to a KL of ~0.009, so larger batches, not limited by node count, keep two.
+    ggml_tensor * w_both = inject && nt <= 16 && w_down->view_src && w_down->view_src == w_inject->view_src ? w_down->view_src : nullptr;
     if (w_both && ggml_is_quantized(w_both->type) &&
             !qwen4exp_has_lora(lctx, w_down) && !qwen4exp_has_lora(lctx, w_inject)) {
         ggml_tensor * both = ggml_mul_mat(ctx0, w_both, xn);
@@ -56,8 +60,13 @@ static ggml_tensor * qwen4exp_hc_mix(
         const int32_t n_inj = w_inject->ne[1];
         const size_t  o_lo  = w_down->view_offs/w_both->nb[1]*both->nb[0];
         const size_t  o_inj = w_inject->view_offs/w_both->nb[1]*both->nb[0];
-        lo      = ggml_reshape_2d(ctx0, ggml_view_1d(ctx0, both, n_lo, o_lo), n_lo, 1);
-        *inject = ggml_reshape_2d(ctx0, ggml_view_1d(ctx0, both, n_inj, o_inj), n_inj, 1);
+        if (nt == 1) {
+            lo      = ggml_reshape_2d(ctx0, ggml_view_1d(ctx0, both, n_lo, o_lo), n_lo, 1);
+            *inject = ggml_reshape_2d(ctx0, ggml_view_1d(ctx0, both, n_inj, o_inj), n_inj, 1);
+        } else { // SCALE needs contiguous rows
+            lo      = ggml_cont(ctx0, ggml_view_2d(ctx0, both, n_lo,  nt, both->nb[1], o_lo));
+            *inject = ggml_cont(ctx0, ggml_view_2d(ctx0, both, n_inj, nt, both->nb[1], o_inj));
+        }
     } else {
         lo = llm_build_context::llm_build_lora_mm(lctx, ctx0, w_down, xn);
         if (inject) {

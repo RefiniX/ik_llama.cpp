@@ -150,14 +150,38 @@ std::pair<ggml_tensor *, ggml_tensor *> delta_net::build_fused_delta_net(ggml_co
     return {output_tokens, new_state};
 }
 
+// a and b are row-adjacent views of one stored 2D tensor (a first): return that tensor so both can be
+// computed with a single matmul, otherwise nullptr. Models that store the pair separately are unaffected.
+static ggml_tensor * merged_rows_parent(const ggml_tensor * a, const ggml_tensor * b) {
+    if (!a || !b || !a->view_src || a->view_src != b->view_src) return nullptr;
+    ggml_tensor * p = a->view_src;
+    if (ggml_n_dims(p) > 2 || a->ne[0] != p->ne[0] || b->ne[0] != p->ne[0] || a->ne[2] != 1 || b->ne[2] != 1) return nullptr;
+    if (a->nb[1] != p->nb[1] || b->nb[1] != p->nb[1]) return nullptr;
+    if (a->view_offs != 0 || b->view_offs != (size_t) a->ne[1]*p->nb[1] || a->ne[1] + b->ne[1] != p->ne[1]) return nullptr;
+    return p;
+}
+
 std::pair<ggml_tensor *, ggml_tensor *> delta_net::build_qkvz(llama_context & lctx, ggml_context * ctx0,
         ggml_tensor * wqkv, ggml_tensor * wqkv_gate,
         ggml_tensor * input, int il, const llm_build_cb & cb, ggml_cgraph * gf) {
 
     const int64_t n_tok = input->ne[1];
-    auto qkv_mixed = llm_build_context::llm_build_lora_mm(lctx, ctx0, wqkv, input);
+    ggml_tensor * qkv_mixed, * z;
+    if (auto * wqkvz = merged_rows_parent(wqkv, wqkv_gate)) {
+        // qkv and z read the same input: one matmul, then the qkv rows and the z rows (as mainline does)
+        auto qkvz = llm_build_context::llm_build_lora_mm(lctx, ctx0, wqkvz, input);
+        cb(qkvz, "qkvz", il);
+        qkv_mixed = ggml_view_2d(ctx0, qkvz, wqkv->ne[1], n_tok, qkvz->nb[1], 0);
+        z = ggml_view_2d(ctx0, qkvz, wqkv_gate->ne[1], n_tok, qkvz->nb[1], ggml_row_size(qkvz->type, wqkv->ne[1]));
+        if (n_tok > 1) { // a single token's slices are already contiguous
+            qkv_mixed = ggml_cont(ctx0, qkv_mixed);
+            z = ggml_cont(ctx0, z);
+        }
+    } else {
+        qkv_mixed = llm_build_context::llm_build_lora_mm(lctx, ctx0, wqkv, input);
+        z = llm_build_context::llm_build_lora_mm(lctx, ctx0, wqkv_gate, input);
+    }
     cb(qkv_mixed, "qkv_mixed", il);
-    ggml_tensor * z = llm_build_context::llm_build_lora_mm(lctx, ctx0, wqkv_gate, input);
     cb(z, "z", il);
     ggml_build_forward_expand(gf, qkv_mixed);
     ggml_build_forward_expand(gf, z);
@@ -260,6 +284,18 @@ std::pair<ggml_tensor *, ggml_tensor *> delta_net::build_beta_gate(llama_context
 
         beta  = ggml_cont_4d(ctx0, b, num_v_heads, 1, n_tok, 1);
         alpha = ggml_cont_3d(ctx0, a, num_v_heads, n_tok, 1);
+    } else if (auto * ba = merged_rows_parent(ssm_beta, ssm_alpha)) {
+        // beta and alpha stored as one tensor: one matmul, then the two row ranges
+        ggml_tensor * mixed_ba = llm_build_context::llm_build_lora_mm(lctx, ctx0, ba, cur);
+        cb(mixed_ba, "linear_attn_mixed_ba", il);
+        beta  = ggml_view_2d(ctx0, mixed_ba, ssm_beta->ne[1],  n_tok, mixed_ba->nb[1], 0);
+        alpha = ggml_view_2d(ctx0, mixed_ba, ssm_alpha->ne[1], n_tok, mixed_ba->nb[1], ggml_row_size(mixed_ba->type, ssm_beta->ne[1]));
+        if (n_tok > 1) {
+            beta  = ggml_cont(ctx0, beta);
+            alpha = ggml_cont(ctx0, alpha);
+        }
+        beta  = ggml_reshape_4d(ctx0, beta, num_v_heads, 1, n_tok, 1);
+        alpha = ggml_reshape_3d(ctx0, alpha, num_v_heads, n_seq_tokens, n_seqs);
     } else {
         beta = llm_build_context::llm_build_lora_mm(lctx, ctx0, ssm_beta, cur);
         cb(beta, "beta", il);
