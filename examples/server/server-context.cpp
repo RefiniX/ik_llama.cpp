@@ -1160,6 +1160,11 @@ server_slot* server_context::get_available_slot(const server_task& task) {
             if (f_keep < cache_ram_similarity) {
                 update_cache = true;
             }
+            // a branch that shares a long prefix keeps most of the slot but still drops its tail
+            const size_t n_discard = cache_token_size - (size_t) (f_keep * cache_token_size);
+            if (cache_ram_save_discard > 0 && n_discard >= (size_t) cache_ram_save_discard) {
+                update_cache = true;
+            }
         }
 
         update_cache = update_cache && prompt_cache;

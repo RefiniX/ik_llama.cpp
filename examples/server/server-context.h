@@ -290,6 +290,7 @@ struct server_context {
     float slot_prompt_similarity = 0.0f;
     int32_t cache_ram_n_min = 0;
     float cache_ram_similarity = 0.5f;
+    int32_t cache_ram_save_discard = 0;
 
     ~server_context();
 

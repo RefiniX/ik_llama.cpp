@@ -3251,6 +3251,11 @@ bool gpt_params_find_arg(int argc, char ** argv, const std::string & arg, gpt_pa
         params.cache_ram_similarity = std::stof(argv[i]);
         return true;
     }
+    if (arg == "-crsd" || arg == "--cache-ram-save-discard") {
+        CHECK_ARG
+        params.cache_ram_save_discard = std::stoi(argv[i]);
+        return true;
+    }
     if (arg == "-cram-n-min" || arg == "--cache-ram-n-min") {
         CHECK_ARG
         params.cache_ram_n_min = std::stoi(argv[i]);
@@ -3457,6 +3462,7 @@ void gpt_params_print_usage(int /*argc*/, char ** argv, const gpt_params & param
     options.push_back({ "*",           "-ctx-ckpt-e NAME, --ctx-checkpoints-eviction NAME", "Eviction strategy for checkpoint. Accepts fifo, variance, lcp and auto. Auto defaults to variance. Variance preserves coverage and maintains uniform interval. lcp pins the longest common prefix root(s) and protects prompt_end checkpoints.  (default: variance)" });
     options.push_back({ "*",           "-cram, --cache-ram N",          "set the maximum cache size in MiB (default: %d, -1 - no limit, 0 - disable)",params.cache_ram_mib });
     options.push_back({ "*",           "-crs,  --cache-ram-similarity N",           "minimum fraction of a cached entry that must match the new prompt for that entry to be reusable (default: %.2f).",params.cache_ram_similarity });
+    options.push_back({ "*",           "-crsd, --cache-ram-save-discard N", "also save the slot to the prompt cache when a new prompt would discard at least N of its tokens, even if more than --cache-ram-similarity of it is kept; keeps agent branches that share a long prefix from re-processing each other's tail (default: %d, 0 = off)", params.cache_ram_save_discard });
     options.push_back({ "*",           "-cram-n-min N, --cache-ram-n-min N",           "minimum number of the cached tokens that triggers prompt cache (default: %d).", params.cache_ram_n_min });
     options.push_back({ "*",           "-n,    --predict N",            "number of tokens to predict (default: %d, -1 = infinity, -2 = until context filled)", params.n_predict });
     options.push_back({ "*",           "-b,    --batch-size N",         "logical maximum batch size (default: %d)", params.n_batch });
