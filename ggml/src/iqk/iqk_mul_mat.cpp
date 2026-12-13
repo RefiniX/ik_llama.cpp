@@ -2672,6 +2672,43 @@ template <int nrc_y> inline void iqk_mul_f32_f32_r(int n_per_row, int n_rows, si
 #endif
 }
 
+// Grouped (#3128) selection of one query row whose scores are per block (c != nullptr, F16 mask): pick the
+// n_top_k/group_size best complete blocks with nth_element, then the boosted tail cells. aux needs n_kv ints.
+static void iqk_indexer_select_grouped(const ggml_tensor * m, int iq, int n_kv, int n_top_k, int group_size,
+        const float * score, int * aux, int32_t * sorted) {
+    const ggml_half h_boost = ggml_fp32_to_fp16(65504.f);
+    auto row = (const uint16_t *)((const char *)m->data + iq*m->nb[1]);
+    auto frow = (const ggml_half *)row;
+    int first_visible = 0;
+    for (; first_visible < n_kv && row[first_visible] != 0 && frow[first_visible] != h_boost; first_visible += group_size);
+    if (first_visible >= n_kv) {
+        for (int j = 0; j < n_top_k; ++j) sorted[j] = j;
+        return;
+    }
+    int last_visible = -1;
+    for (int j = first_visible + group_size-1; j < n_kv; j += group_size) {
+        if (row[j] == 0) last_visible = j;
+    }
+    int nhave = (last_visible + 1 - first_visible) / group_size;
+    int nneed = n_top_k / group_size;
+    if (nhave <= nneed) {
+        for (int j = 0; j < n_top_k; ++j) sorted[j] = std::min<int>(n_kv - 1, first_visible + j);
+        return;
+    }
+    first_visible /= group_size;
+    for (int j = 0; j < nhave; ++j) aux[j] = first_visible + j;
+    std::nth_element(aux, aux + nneed, aux + nhave, [score] (int32_t l, int32_t r) -> bool { return score[l] > score[r] || (score[l] == score[r] && l < r); });
+    for (int j = 0; j < nneed; ++j) {
+        for (int k = 0; k < group_size; ++k) sorted[group_size*j + k] = group_size*aux[j] + k;
+    }
+    int nin = nneed*group_size;
+    for (int j = (first_visible + nhave)*group_size; j < n_kv && nin < n_top_k; ++j) {
+        if (frow[j] == h_boost) sorted[nin++] = j;
+    }
+    int last_kv = n_kv - 1;
+    for (; nin < n_top_k; ++nin) sorted[nin] = last_kv--;
+}
+
 // One query row's scratch when several rows are selected in parallel: block scores, cell scores, and the
 // sorted / idx_inf / idx_aux / counts arrays of iqk_bucket_topk.
 static size_t iqk_topk_row_bytes(int64_t n_blocks, int64_t n_kv) {
@@ -3135,7 +3172,9 @@ bool iqk_indexer_topk(struct ggml_tensor * dst, void * work_buffer, barrier_t ba
     // costs about 1 ms per row at 32k cells. Score every row first, then run the same iqk_bucket_topk for row r on
     // thread r with its own scratch: each row gets the same indices in the same order. Grouped scores (c) take
     // the per-row path below, whose selection (#3128) is cheap and differs from iqk_bucket_topk over all cells.
-    if (!select_groups && !c && q->ne[2] > 1) {
+    // Grouped scores with an F16 mask (Qwen4 QSA) run their #3128 selection for row r on thread r as well.
+    const bool rows_grouped = c && m->type == GGML_TYPE_F16 && group_size > 1;
+    if (!select_groups && (!c || rows_grouped) && q->ne[2] > 1) {
         const int nrows = q->ne[2];
         auto rows_base = (char *)GGML_PAD((uintptr_t)(kept + (n_b + 31)/32), 64);
         const size_t row_bytes = iqk_topk_row_bytes(k->ne[1], n_kv);
@@ -3147,7 +3186,11 @@ bool iqk_indexer_topk(struct ggml_tensor * dst, void * work_buffer, barrier_t ba
                 DataInfo info{kq_th, this_q, (size_t)n_this_thread, (size_t)row_size_q, 0, 1, nullptr, 0};
                 mm.mul_mat_NxM(k->ne[0], (const char *)k->data + first*k->nb[1], k->nb[1], info, n_this_thread, q->ne[1]);
                 auto sc = row_score(iq) + first;
-                iqk_indexer_mask_row(m, iq, first, n_this_thread, sc);
+                if (c) {
+                    for (int j = 0; j < n_this_thread; ++j) sc[j] = 0.0f;
+                } else {
+                    iqk_indexer_mask_row(m, iq, first, n_this_thread, sc);
+                }
                 auto kq_i = kq_th;
                 for (int i = 0; i < int(q->ne[1]); ++i) {
                     float wi = this_w[i];
@@ -3166,7 +3209,11 @@ bool iqk_indexer_topk(struct ggml_tensor * dst, void * work_buffer, barrier_t ba
             auto i_inf = srt + n_kv;
             auto i_aux = i_inf + n_kv;
             auto cnt   = i_aux + n_kv;
-            iqk_bucket_topk(n_kv, n_top_k, sc, srt, i_inf, k_n_bucket, cnt, i_aux);
+            if (rows_grouped) {
+                iqk_indexer_select_grouped(m, ith, n_kv, n_top_k, group_size, sc, (int *)i_inf, srt);
+            } else {
+                iqk_bucket_topk(n_kv, n_top_k, sc, srt, i_inf, k_n_bucket, cnt, i_aux);
+            }
             std::memcpy((char *)dst->data + dst->nb[1]*ith, srt, n_top_k*sizeof(int32_t));
         }
         return true;
