@@ -1190,6 +1190,7 @@ struct ggml_backend_sched_split {
 
 struct ggml_backend_sched {
     bool is_reset; // true if the scheduler has been reset since the last graph split
+    bool hv_clear; // true once hv_tensor_backend_ids / hv_tensor_copies have been cleared in full
     bool is_alloc;
 
     int n_backends;
@@ -2959,9 +2960,27 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
 void ggml_backend_sched_reset(ggml_backend_sched_t sched) {
     // reset state for the next run
     if (!sched->is_reset) {
+        if (sched->hv_clear) {
+            // only the hash slots used by the last graph can hold values (every write goes through
+            // ggml_hash_find_or_insert): clear those instead of the whole table, which is sized for the
+            // largest graph and costs a ~1 MB memset per decode
+            const size_t n_words = ggml_bitset_size(sched->hash_set.size);
+            const size_t n_cp    = (size_t) sched->n_backends * sched->n_copies;
+            for (size_t w = 0; w < n_words; ++w) {
+                ggml_bitset_t bits = sched->hash_set.used[w];
+                for (size_t i = w << BITSET_SHR; bits; bits >>= 1, ++i) {
+                    if (bits & 1) {
+                        sched->hv_tensor_backend_ids[i] = -1;
+                        memset(sched->hv_tensor_copies + i*n_cp, 0, n_cp * sizeof(struct ggml_tensor *));
+                    }
+                }
+            }
+        } else {
+            memset(sched->hv_tensor_backend_ids, -1, sched->hash_set.size * sizeof(sched->hv_tensor_backend_ids[0]));
+            memset(sched->hv_tensor_copies,       0, sched->hash_set.size * sched->n_backends * sched->n_copies * sizeof(struct ggml_tensor *));
+            sched->hv_clear = true;
+        }
         ggml_hash_set_reset(&sched->hash_set);
-        memset(sched->hv_tensor_backend_ids, -1, sched->hash_set.size * sizeof(sched->hv_tensor_backend_ids[0]));
-        memset(sched->hv_tensor_copies,       0, sched->hash_set.size * sched->n_backends * sched->n_copies * sizeof(struct ggml_tensor *));
         sched->is_reset = true;
     }
     sched->is_alloc = false;

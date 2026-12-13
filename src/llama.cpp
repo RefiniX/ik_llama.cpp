@@ -9371,7 +9371,33 @@ static int llama_decode_internal(
                     GGML_ASSERT( n_outputs_prev + n_outputs_new <= n_outputs);
                     GGML_ASSERT((n_outputs_prev + n_outputs_new)*n_vocab <= (int64_t) lctx.logits_size);
 
-                    if (res->ne[1] == n_tokens && n_outputs_new < n_tokens) {
+                    // logits of a large vocabulary (about 1 MB per row for 248k tokens) on the CPU: copy them with
+                    // the compute threads instead of one memcpy on the main thread while the others wait
+                    bool copied = false;
+                    if (ggml_backend_is_cpu(backend_res) && res->buffer &&
+                            ggml_backend_buffer_is_host(res->buffer) && res->nb[1] == n_vocab*sizeof(float) &&
+                            (size_t) n_outputs_new*n_vocab*sizeof(float) >= (size_t(512) << 10)) {
+                        const size_t row_bytes = n_vocab*sizeof(float);
+                        std::vector<ggml_host_copy_range> rows;
+                        if (res->ne[1] == n_tokens && n_outputs_new < n_tokens) {
+                            if (u_batch.logits && !embd_pooled) {
+                                int32_t i_out = 0;
+                                for (uint32_t i = 0; i < n_tokens; i++) {
+                                    if (u_batch.logits[i]) {
+                                        rows.push_back({ logits_out + i_out*n_vocab, (const char *) res->data + i*row_bytes, row_bytes });
+                                        i_out++;
+                                    }
+                                }
+                            } else if (cur_token + n_tokens >= n_tokens_all) {
+                                rows.push_back({ logits_out, (const char *) res->data + (n_tokens - 1)*row_bytes, row_bytes });
+                            }
+                        } else {
+                            rows.push_back({ logits_out, res->data, n_outputs_new*row_bytes });
+                        }
+                        copied = !rows.empty() && ggml_parallel_host_copy(rows.data(), (int) rows.size());
+                    }
+                    if (copied) {
+                    } else if (res->ne[1] == n_tokens && n_outputs_new < n_tokens) {
                         int32_t i_out = 0;
                         if (u_batch.logits && !embd_pooled) {
                             for (uint32_t i = 0; i < n_tokens; i++) {
