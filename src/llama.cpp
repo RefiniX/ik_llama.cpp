@@ -12339,6 +12339,7 @@ int32_t llama_get_kv_cache_used_cells(const struct llama_context * ctx) {
 void llama_kv_cache_clear(struct llama_context * ctx) {
     llama_kv_cache_clear(ctx->kv_self);
     llama_reset_dsv4_state(ctx);
+    ctx->ple_hist.clear();
 }
 
 // Unified speculative-checkpoint
@@ -12872,8 +12873,34 @@ void llama_spec_ckpt_discard(struct llama_context * ctx, llama_ckpt_data ckpt_ty
     llama_dsv4_spec_ckpt_discard(ctx, ckpt_type);
 }
 
+// PLE n-gram history: positions removed from the cache must not feed later lookups. M-RoPE gives
+// an image fewer positions than tokens, so the positions right after an image are never written
+// by the current prompt and would otherwise still hold another conversation's tokens.
+static void llama_ple_hist_rm(llama_context * ctx, llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
+    if (ctx->ple_hist.empty()) {
+        return;
+    }
+    const llama_token eos = ctx->model.hparams.ple_eos_token_id;
+    p0 = std::max<llama_pos>(p0, 0);
+    for (auto & [seq, hist] : ctx->ple_hist) {
+        if (seq_id >= 0 && seq != seq_id) {
+            continue;
+        }
+        if (p1 < 0 || p1 >= (llama_pos) hist.size()) {
+            if (p0 < (llama_pos) hist.size()) {
+                hist.resize(p0);
+            }
+        } else {
+            std::fill(hist.begin() + std::min<llama_pos>(p0, p1), hist.begin() + p1, eos);
+        }
+    }
+}
+
 bool llama_kv_cache_seq_rm(struct llama_context * ctx, llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
     const bool result = llama_kv_cache_seq_rm(ctx->kv_self, seq_id, p0, p1);
+    if (result) {
+        llama_ple_hist_rm(ctx, seq_id, p0, p1);
+    }
     if (result && llm_arch_is_dsv4(ctx->model.arch) && p0 <= 0 && p1 < 0) {
         llama_reset_dsv4_state(ctx, seq_id);
     }
@@ -12904,6 +12931,9 @@ void llama_kv_cache_seq_cp(struct llama_context * ctx, llama_seq_id seq_id_src, 
 
 void llama_kv_cache_seq_keep(struct llama_context * ctx, llama_seq_id seq_id) {
     llama_kv_cache_seq_keep(ctx->kv_self, seq_id);
+    for (auto it = ctx->ple_hist.begin(); it != ctx->ple_hist.end(); ) {
+        it = it->first == seq_id ? std::next(it) : ctx->ple_hist.erase(it);
+    }
 }
 
 void llama_kv_cache_seq_add(struct llama_context * ctx, llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos delta) {
@@ -15222,6 +15252,16 @@ static size_t llama_state_seq_get_data_internal(struct llama_context * ctx, llam
     llama_synchronize(ctx);
 
     data_ctx.write_kv_cache(ctx, seq_id, flags);
+    // PLE n-gram history: a restored sequence must see its own predecessors, not whatever the
+    // slot held before (full sequence states only; partial checkpoints roll back within a sequence)
+    if (ctx->model.hparams.ple_ngram_size > 0 && flags == 0 && seq_id >= 0) {
+        const auto it = ctx->ple_hist.find(seq_id);
+        const uint32_t n = it == ctx->ple_hist.end() ? 0 : (uint32_t) it->second.size();
+        data_ctx.write(&n, sizeof(n));
+        if (n > 0) {
+            data_ctx.write(it->second.data(), n*sizeof(llama_token));
+        }
+    }
     data_ctx.flush();
 
     return data_ctx.get_size_written();
@@ -15249,6 +15289,15 @@ static size_t llama_state_seq_set_data_internal(struct llama_context * ctx, llam
     llama_synchronize(ctx);
 
     data_ctx.read_kv_cache(ctx, dest_seq_id, flags);
+    if (ctx->model.hparams.ple_ngram_size > 0 && flags == 0 && dest_seq_id >= 0) {
+        uint32_t n = 0;
+        data_ctx.read_to(&n, sizeof(n));
+        auto & hist = ctx->ple_hist[dest_seq_id];
+        hist.resize(n);
+        if (n > 0) {
+            data_ctx.read_to(hist.data(), n*sizeof(llama_token));
+        }
+    }
 
     return data_ctx.get_size_read();
 }
