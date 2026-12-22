@@ -3280,6 +3280,7 @@ struct ggml_compute_state_shared {
 
     enum ggml_status ec;
     bool owns_numa_barrier;
+    bool owns_dissem_barrier;
 
 #ifdef GGML_NUMA_SHARD
     // per-node chunk counters for node-owned expert rows (--numa shard), one cache line each
@@ -5247,10 +5248,115 @@ static inline void ggml_barrier_impl(struct ggml_compute_state_shared * shared) 
     }
 }
 
+// Dissemination barrier for a single NUMA node. In round k = 0, 1, ... thread i sets a flag of thread
+// (i + 2^k) % nth and waits for its own flag of that round, so no cache line is written by more than one thread and
+// there is no read-modify-write. 64 threads on one EPYC 9555 (8 CCDs) pass it in 1.2 us against 2.2 us for
+// "#pragma omp barrier"; token generation of a large MoE model runs ~2800 barriers per token (Qwen3.8: x1.09).
+// A flag holds an epoch that only grows; every thread of a graph passes the same number of barriers, so all threads
+// start a graph from the same base and agree on the epoch of each barrier.
+// The flags are global: a graph computed while another one owns them uses the ordinary barrier.
+// GGML_DISSEM_BARRIER=0 turns it off.
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(_WIN32)
+#define GGML_DISSEM_BARRIER
+#define GGML_DISSEM_MAX_THREADS 512
+#define GGML_DISSEM_ROUNDS      10
+
+struct ggml_dissem_flag {
+    _Alignas(64) atomic_llong v;
+};
+static struct ggml_dissem_flag g_dissem[GGML_DISSEM_MAX_THREADS][GGML_DISSEM_ROUNDS];
+static atomic_flag g_dissem_busy = ATOMIC_FLAG_INIT;
+static long long g_dissem_base  = 0;  // epoch reached by the previous graph
+static int       g_dissem_on    = -1;
+static int       g_dissem_group = 0;
+static __thread int       tl_dissem_ith   = 0;
+static __thread long long tl_dissem_epoch = 0;
+
+static inline void ggml_dissem_set(int i, int k, long long e) {
+    atomic_store_explicit(&g_dissem[i][k].v, e, memory_order_release);
+}
+
+// Wait until flag k of thread i reaches epoch e. Spin, but give the core away now and then: with every core busy a
+// descheduled partner would otherwise only get back when the scheduler preempts the spinner (as in ggml_barrier_impl)
+static inline void ggml_dissem_wait(int i, int k, long long e) {
+    int spins = 0;
+    while (atomic_load_explicit(&g_dissem[i][k].v, memory_order_acquire) < e) {
+    #if defined(__SSE3__)
+        _mm_pause();
+    #elif defined __ARM_NEON
+        __asm__ __volatile__("isb\n");
+    #endif
+        if (++spins == 100000) {
+            spins = 0;
+            sched_yield();
+        }
+    }
+}
+
+// GGML_BARRIER_GROUP=G: two levels for threads that share a last-level cache in groups of G consecutive threads (G = 8
+// is one CCD of a Zen 4 / Zen 5 EPYC when threads are bound to consecutive cores, e.g. OMP_PROC_BIND=close
+// OMP_PLACES=cores). Dissemination inside the group (flags 0-3), then among the first threads of the groups
+// (flags 4-8), then the first thread releases its group (flag 9). 64 threads on an EPYC 9555: 0.99 us against 1.21 us.
+static void ggml_dissem_group_barrier(int i, int n, int G, long long e) {
+    const int c = i / G, j = i % G, base = c*G, nc = (n + G - 1)/G;
+    const int m = c == nc - 1 ? n - base : G;
+    for (int k = 0, d = 1; d < m; ++k, d <<= 1) {
+        ggml_dissem_set(base + (j + d) % m, k, e);
+        ggml_dissem_wait(i, k, e);
+    }
+    if (j == 0) {
+        for (int k = 4, d = 1; d < nc; ++k, d <<= 1) {
+            ggml_dissem_set(((c + d) % nc)*G, k, e);
+            ggml_dissem_wait(i, k, e);
+        }
+        ggml_dissem_set(base, 9, e);
+    } else {
+        ggml_dissem_wait(base, 9, e);
+    }
+}
+
+static void ggml_dissem_barrier(int n) {
+    const int i = tl_dissem_ith;
+    const long long e = ++tl_dissem_epoch;
+    if (g_dissem_group > 1 && n > g_dissem_group && n <= 32*g_dissem_group) {
+        ggml_dissem_group_barrier(i, n, g_dissem_group, e);
+        return;
+    }
+    for (int k = 0, d = 1; d < n; ++k, d <<= 1) {
+        ggml_dissem_set((i + d) % n, k, e);
+        ggml_dissem_wait(i, k, e);
+    }
+}
+
+// called by one thread, before the workers start
+static bool ggml_dissem_try_acquire(int n_threads) {
+    if (n_threads <= 1 || n_threads > GGML_DISSEM_MAX_THREADS || ggml_is_numa()) return false;
+    if (atomic_flag_test_and_set(&g_dissem_busy)) return false;
+    if (g_dissem_on < 0) {
+        const char * on = getenv("GGML_DISSEM_BARRIER");
+        const char * g  = getenv("GGML_BARRIER_GROUP");
+        g_dissem_on    = on ? atoi(on) != 0 : 1;
+        g_dissem_group = g ? atoi(g) : 0;
+        if (g_dissem_group > 16) g_dissem_group = 0; // flags 0-3 cover at most 16 threads
+    }
+    if (!g_dissem_on) {
+        atomic_flag_clear(&g_dissem_busy);
+        return false;
+    }
+    return true;
+}
+#endif
+
 static void ggml_barrier(struct ggml_compute_state_shared * shared) {
 #ifdef GGML_NUMA_SHARD
     if (shared->owns_numa_barrier) {
         ggml_numa_barrier_wait();
+        return;
+    }
+#endif
+#ifdef GGML_DISSEM_BARRIER
+    if (shared->owns_dissem_barrier) {
+        ggml_dissem_barrier(shared->n_threads);
         return;
     }
 #endif
@@ -32237,6 +32343,12 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
     if (state->shared->owns_numa_barrier) {
         ggml_numa_set_thread_node(ggml_numa_node_for_thread(state->ith, state->shared->n_threads));
     }
+#ifdef GGML_DISSEM_BARRIER
+    if (state->shared->owns_dissem_barrier) {
+        tl_dissem_ith   = state->ith;
+        tl_dissem_epoch = g_dissem_base;
+    }
+#endif
 
 #if defined(__SSE__) && !defined(__riscv)
     // FTZ | DAZ: denormal operands are very slow on Intel (microcode assist)
@@ -32327,6 +32439,7 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
         /*.current_chunk           =*/ 0,
         /*.ec                      =*/ GGML_STATUS_SUCCESS,
         /*.owns_numa_barrier       =*/ false,
+        /*.owns_dissem_barrier     =*/ false,
 #ifdef GGML_NUMA_SHARD
         /*.node_chunk              =*/ {{ 0 }},
 #endif
@@ -32351,6 +32464,9 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
                 state_shared.n_threads = n_threads;
                 // the implicit barrier at the end of this 'single' publishes the NUMA barrier setup to all workers
                 state_shared.owns_numa_barrier = ggml_numa_barrier_try_acquire(n_threads, state_shared.n_batch);
+#ifdef GGML_DISSEM_BARRIER
+                state_shared.owns_dissem_barrier = !state_shared.owns_numa_barrier && ggml_dissem_try_acquire(n_threads);
+#endif
             }
 
             struct ggml_compute_state worker = {
@@ -32384,6 +32500,9 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
         };
     }
     state_shared.owns_numa_barrier = ggml_numa_barrier_try_acquire(n_threads, state_shared.n_batch);
+#ifdef GGML_DISSEM_BARRIER
+    state_shared.owns_dissem_barrier = !state_shared.owns_numa_barrier && ggml_dissem_try_acquire(n_threads);
+#endif
 
     // create thread pool
     for (int j = 1; j < n_threads; ++j) {
@@ -32408,6 +32527,12 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
     if (state_shared.owns_numa_barrier) {
         ggml_numa_barrier_release();
     }
+#ifdef GGML_DISSEM_BARRIER
+    if (state_shared.owns_dissem_barrier) {
+        g_dissem_base = tl_dissem_epoch; // the caller is worker 0; every thread passed the same barriers
+        atomic_flag_clear(&g_dissem_busy);
+    }
+#endif
 
 #if defined(__gnu_linux__)
     if (restore_affinity) {
